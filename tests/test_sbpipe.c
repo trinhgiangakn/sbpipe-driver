@@ -185,6 +185,36 @@ static int test_tc04_write_block_when_full(void)
 	fcntl(rfd, F_SETFL, fcntl(rfd, F_GETFL, 0) | O_NONBLOCK);
 	while (read(rfd, full, g_capacity) > 0)
 		;
+
+	/* Kiem tra ghi nguyen tu <= 64B va ghi mot phan > 64B khi gan day (con 10 byte) */
+	fcntl(wfd, F_SETFL, fcntl(wfd, F_GETFL, 0) | O_NONBLOCK);
+	memset(full, 0, g_capacity);
+	n = write(wfd, full, g_capacity - 10);
+	if (n != (ssize_t)(g_capacity - 10)) {
+		fprintf(stderr, "FAIL [%s:%d]: fill to capacity-10 (got %zd, expected %zu)\n",
+			__func__, __LINE__, n, g_capacity - 10);
+		goto out;
+	}
+	errno = 0;
+	n = write(wfd, full, 64);
+	if (!(n == -1 && errno == EAGAIN)) {
+		fprintf(stderr, "FAIL [%s:%d]: 64B must not partially write (n=%zd, errno=%d)\n",
+			__func__, __LINE__, n, errno);
+		goto out;
+	}
+	n = write(wfd, full, 100);
+	if (n != 10) {
+		fprintf(stderr, "FAIL [%s:%d]: 100B must partially write 10B (got %zd)\n",
+			__func__, __LINE__, n);
+		goto out;
+	}
+	n = read(rfd, full, g_capacity);
+	if (n != (ssize_t)g_capacity) {
+		fprintf(stderr, "FAIL [%s:%d]: drain after partial write (got %zd, expected %zu)\n",
+			__func__, __LINE__, n, g_capacity);
+		goto out;
+	}
+
 	printf("[PASS] TC04: write() blocks when full & wakes on read (capacity=%zu)\n",
 	       g_capacity);
 	ret = 0;
