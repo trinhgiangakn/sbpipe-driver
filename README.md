@@ -26,8 +26,8 @@ sbpipe/
 │   ├── Makefile          # Kbuild biên dịch chéo sbpipe.ko và bản lỗi bug_nolock
 │   └── sbpipe.c          # Mã nguồn character driver sbpipe
 └── tests/
-    ├── run_tests.sh      # Script điều phối duy nhất (chạy TC01–TC11 và kiểm tra dmesg)
-    └── test_sbpipe.c     # Bộ kiểm thử đa luồng C (pthreads) cho TC01–TC09 và TC11
+    ├── run_tests.sh      # Script điều phối duy nhất (chạy TC01–TC12 và kiểm tra dmesg)
+    └── test_sbpipe.c     # Bộ kiểm thử đa luồng C (pthreads) hỗ trợ --capacity, --stress-only
 ```
 
 ## 3. Hướng dẫn biên dịch (trên WSL2)
@@ -89,15 +89,18 @@ sudo dmesg | tail -n 10
 
 - Tham số 1: đường dẫn tới file `.ko` (mặc định `./sbpipe.ko`).
 - Tham số 2: thời gian chạy stress test `TC11` tính bằng giây (mặc định `60`).
-- Script trả về mã thoát `0` khi tất cả `TC01`–`TC11` đạt và `dmesg` không có `Oops`/`BUG:`/`WARNING:`/`KASAN:`/`lockdep`.
+- Script chạy `TC01`–`TC11` (`capacity=4096`), `TC12` (`capacity=1024`), kiểm tra `dmesg`, và trả về mã thoát `0` khi tất cả đạt.
+- Có thể chạy trực tiếp binary test với cờ tùy chọn: `./test_sbpipe --capacity <n> <giây>` hoặc `./test_sbpipe --stress-only <giây>`.
 
 ### 4.3. Kiểm chứng phát hiện lỗi với bản bỏ khóa (`BUG_NO_LOCK`)
 
 ```bash
+# Chạy đầy đủ (thường dừng tại TC05: packet bytes interleaved!)
 ./run_tests.sh ./sbpipe_nolock.ko 60
-```
 
-Test case `TC05` sẽ phát hiện lỗi trộn byte giữa hai luồng ghi song song: `FAIL [test_tc05_atomic_64:216]: packet bytes interleaved!`.
+# Chạy riêng TC11 trên bản bỏ khóa (phát hiện CORRUPT PACKET! / OUT-OF-ORDER/DUP SEQ!)
+./run_tests.sh ./sbpipe_nolock.ko 10 --stress-only
+```
 
 ## 5. Tóm tắt bộ test case
 
@@ -111,6 +114,7 @@ Test case `TC05` sẽ phát hiện lỗi trộn byte giữa hai luồng ghi song
 | `TC06` | `O_NONBLOCK`: `read()` khi rỗng và `write()` khi đầy trả `-EAGAIN` |
 | `TC07` | Signal (`SIGUSR1`, tắt `SA_RESTART`) ngắt `read()`/`write()` đang ngủ (`-ERESTARTSYS` / `EINTR`) |
 | `TC08` | Con trỏ user không hợp lệ trả `-EFAULT`, giữ nguyên nội dung buffer |
-| `TC09` | `poll()` báo đúng `POLLOUT`, `POLLIN`, `POLLHUP` |
+| `TC09` | `poll()` kiểm tra đủ 4 trạng thái: `EMPTY`, `PARTIAL`, `FULL` (không có `POLLOUT`), và `EOF` (đủ `POLLIN \| POLLHUP`) |
 | `TC10` | `rmmod` bị từ chối khi còn tệp mở; đóng hết gỡ sạch `/dev`, `/sys/class`, `/proc/devices` |
-| `TC11` | Stress test 4 writer + 4 reader trong 60 giây, kiểm tra toàn vẹn gói 32 byte và `dmesg` sạch |
+| `TC11` | Stress test 4 writer + 4 reader trong 60 giây, kiểm tra `magic`, `checksum`, `seq` tăng ngặt theo từng writer trên mỗi reader, tổng gói & tổng `seq`, và `dmesg` sạch |
+| `TC12` | Nạp lại module với tham số khác mặc định (`capacity=1024`) và chạy lại toàn bộ `TC01`–`TC09` & `TC11` (3 giây) với `--capacity 1024` |

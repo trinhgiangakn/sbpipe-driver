@@ -14,7 +14,8 @@
 
 #define DEV0 "/dev/sbpipe0"
 #define DEV1 "/dev/sbpipe1"
-#define CAPACITY 4096
+
+static size_t g_capacity = 4096;
 
 #define ASSERT_TRUE(cond, msg)                                                 \
 	do {                                                                   \
@@ -143,32 +144,56 @@ static int test_tc04_write_block_when_full(void)
 {
 	int rfd = open(DEV0, O_RDONLY);
 	int wfd = open(DEV0, O_WRONLY);
-	char full[CAPACITY];
+	char *full = malloc(g_capacity);
 	char extra[64];
 	pthread_t th;
 	ssize_t n;
+	int ret = -1;
 
-	ASSERT_TRUE(rfd >= 0 && wfd >= 0, "open");
-	memset(full, 'X', sizeof(full));
+	if (!full) {
+		perror("malloc");
+		if (wfd >= 0) close(wfd);
+		if (rfd >= 0) close(rfd);
+		return -1;
+	}
+	if (rfd < 0 || wfd < 0) {
+		fprintf(stderr, "FAIL [%s:%d]: open (errno=%d: %s)\n",
+			__func__, __LINE__, errno, strerror(errno));
+		goto out;
+	}
+
+	memset(full, 'X', g_capacity);
 	memset(extra, 'Y', sizeof(extra));
 
-	n = write(wfd, full, sizeof(full));
-	ASSERT_TRUE(n == CAPACITY, "fill buffer to capacity");
+	n = write(wfd, full, g_capacity);
+	if (n != (ssize_t)g_capacity) {
+		fprintf(stderr, "FAIL [%s:%d]: fill buffer to capacity (got %zd, expected %zu)\n",
+			__func__, __LINE__, n, g_capacity);
+		goto out;
+	}
 
 	pthread_create(&th, NULL, delayed_reader_fn, &rfd);
 	n = write(wfd, extra, sizeof(extra));
 	pthread_join(th, NULL);
-	ASSERT_TRUE(n == sizeof(extra), "blocked write succeeded after read");
+	if (n != (ssize_t)sizeof(extra)) {
+		fprintf(stderr, "FAIL [%s:%d]: blocked write succeeded after read (got %zd)\n",
+			__func__, __LINE__, n);
+		goto out;
+	}
 
 	/* Don sach buffer */
-	while (read(rfd, full, sizeof(full)) > 0) {
-		int flags = fcntl(rfd, F_GETFL, 0);
-		fcntl(rfd, F_SETFL, flags | O_NONBLOCK);
-	}
-	close(wfd);
-	close(rfd);
-	printf("[PASS] TC04: write() blocks when full & wakes on read\n");
-	return 0;
+	fcntl(rfd, F_SETFL, fcntl(rfd, F_GETFL, 0) | O_NONBLOCK);
+	while (read(rfd, full, g_capacity) > 0)
+		;
+	printf("[PASS] TC04: write() blocks when full & wakes on read (capacity=%zu)\n",
+	       g_capacity);
+	ret = 0;
+
+out:
+	if (wfd >= 0) close(wfd);
+	if (rfd >= 0) close(rfd);
+	free(full);
+	return ret;
 }
 
 /* TC05: write() <= 64 byte atomic, khong bao gio xen ke */
@@ -185,7 +210,7 @@ static void *atomic_writer_fn(void *arg)
 	memset(pkt, a->ch, sizeof(pkt));
 	for (int i = 0; i < a->iters; i++) {
 		ssize_t n = write(a->fd, pkt, sizeof(pkt));
-		if (n != sizeof(pkt)) {
+		if (n != (ssize_t)sizeof(pkt)) {
 			fprintf(stderr, "atomic write failed: %zd\n", n);
 			return (void *)-1;
 		}
@@ -211,7 +236,7 @@ static int test_tc05_atomic_64(void)
 	/* Cho 2 luong ghi trong khi ta doc lien tuc */
 	for (int i = 0; i < 1000; i++) {
 		ssize_t n = read(rfd, pkt, sizeof(pkt));
-		ASSERT_TRUE(n == sizeof(pkt), "read 64B packet");
+		ASSERT_TRUE(n == (ssize_t)sizeof(pkt), "read 64B packet");
 		for (int j = 1; j < 64; j++) {
 			ASSERT_TRUE(pkt[j] == pkt[0],
 				    "packet bytes interleaved!");
@@ -234,26 +259,55 @@ static int test_tc06_nonblock(void)
 {
 	int rfd = open(DEV0, O_RDONLY | O_NONBLOCK);
 	int wfd = open(DEV0, O_WRONLY | O_NONBLOCK);
-	char buf[CAPACITY];
+	char *buf = malloc(g_capacity);
 	ssize_t n;
+	int ret = -1;
 
-	ASSERT_TRUE(rfd >= 0 && wfd >= 0, "open nonblock");
+	if (!buf) {
+		perror("malloc");
+		if (wfd >= 0) close(wfd);
+		if (rfd >= 0) close(rfd);
+		return -1;
+	}
+	if (rfd < 0 || wfd < 0) {
+		fprintf(stderr, "FAIL [%s:%d]: open nonblock (errno=%d: %s)\n",
+			__func__, __LINE__, errno, strerror(errno));
+		goto out;
+	}
+
 	errno = 0;
 	n = read(rfd, buf, 10);
-	ASSERT_TRUE(n == -1 && errno == EAGAIN, "nonblock read empty -> EAGAIN");
+	if (!(n == -1 && errno == EAGAIN)) {
+		fprintf(stderr, "FAIL [%s:%d]: nonblock read empty -> EAGAIN (n=%zd, errno=%d)\n",
+			__func__, __LINE__, n, errno);
+		goto out;
+	}
 
-	memset(buf, 'Z', sizeof(buf));
-	ASSERT_TRUE(write(wfd, buf, sizeof(buf)) == CAPACITY, "fill");
+	memset(buf, 'Z', g_capacity);
+	if (write(wfd, buf, g_capacity) != (ssize_t)g_capacity) {
+		fprintf(stderr, "FAIL [%s:%d]: fill\n", __func__, __LINE__);
+		goto out;
+	}
+
 	errno = 0;
 	n = write(wfd, "X", 1);
-	ASSERT_TRUE(n == -1 && errno == EAGAIN, "nonblock write full -> EAGAIN");
+	if (!(n == -1 && errno == EAGAIN)) {
+		fprintf(stderr, "FAIL [%s:%d]: nonblock write full -> EAGAIN (n=%zd, errno=%d)\n",
+			__func__, __LINE__, n, errno);
+		goto out;
+	}
 
-	while (read(rfd, buf, sizeof(buf)) > 0)
+	while (read(rfd, buf, g_capacity) > 0)
 		;
-	close(wfd);
-	close(rfd);
-	printf("[PASS] TC06: O_NONBLOCK returns EAGAIN\n");
-	return 0;
+	printf("[PASS] TC06: O_NONBLOCK returns EAGAIN (capacity=%zu)\n",
+	       g_capacity);
+	ret = 0;
+
+out:
+	if (wfd >= 0) close(wfd);
+	if (rfd >= 0) close(rfd);
+	free(buf);
+	return ret;
 }
 
 /* TC07: Signal ngat read()/write() dang ngu -> EINTR (-ERESTARTSYS) */
@@ -275,8 +329,21 @@ static int test_tc07_signal_erestartsys(void)
 	int wfd = open(DEV0, O_WRONLY);
 	struct sig_arg sarg = { .target = pthread_self() };
 	pthread_t th;
-	char buf[CAPACITY];
+	char *buf = malloc(g_capacity);
 	ssize_t n;
+	int ret = -1;
+
+	if (!buf) {
+		perror("malloc");
+		if (wfd >= 0) close(wfd);
+		if (rfd >= 0) close(rfd);
+		return -1;
+	}
+	if (rfd < 0 || wfd < 0) {
+		fprintf(stderr, "FAIL [%s:%d]: open (errno=%d: %s)\n",
+			__func__, __LINE__, errno, strerror(errno));
+		goto out;
+	}
 
 	sa.sa_handler = sigusr1_handler;
 	sa.sa_flags = 0; /* Khong dat SA_RESTART de bat duoc EINTR */
@@ -287,25 +354,40 @@ static int test_tc07_signal_erestartsys(void)
 	errno = 0;
 	n = read(rfd, buf, 10);
 	pthread_join(th, NULL);
-	ASSERT_TRUE(n == -1 && errno == EINTR && got_sig, "read -> EINTR");
+	if (!(n == -1 && errno == EINTR && got_sig)) {
+		fprintf(stderr, "FAIL [%s:%d]: read -> EINTR (n=%zd, errno=%d, got_sig=%d)\n",
+			__func__, __LINE__, n, errno, (int)got_sig);
+		goto out;
+	}
 
-	memset(buf, 'S', sizeof(buf));
-	ASSERT_TRUE(write(wfd, buf, sizeof(buf)) == CAPACITY, "fill");
+	memset(buf, 'S', g_capacity);
+	if (write(wfd, buf, g_capacity) != (ssize_t)g_capacity) {
+		fprintf(stderr, "FAIL [%s:%d]: fill\n", __func__, __LINE__);
+		goto out;
+	}
 	got_sig = 0;
 	pthread_create(&th, NULL, send_sig_fn, &sarg);
 	errno = 0;
 	n = write(wfd, "A", 1);
 	pthread_join(th, NULL);
-	ASSERT_TRUE(n == -1 && errno == EINTR && got_sig, "write -> EINTR");
+	if (!(n == -1 && errno == EINTR && got_sig)) {
+		fprintf(stderr, "FAIL [%s:%d]: write -> EINTR (n=%zd, errno=%d, got_sig=%d)\n",
+			__func__, __LINE__, n, errno, (int)got_sig);
+		goto out;
+	}
 
 	/* Don sach */
 	fcntl(rfd, F_SETFL, O_RDONLY | O_NONBLOCK);
-	while (read(rfd, buf, sizeof(buf)) > 0)
+	while (read(rfd, buf, g_capacity) > 0)
 		;
-	close(wfd);
-	close(rfd);
 	printf("[PASS] TC07: signal interrupts blocking I/O (EINTR / -ERESTARTSYS)\n");
-	return 0;
+	ret = 0;
+
+out:
+	if (wfd >= 0) close(wfd);
+	if (rfd >= 0) close(rfd);
+	free(buf);
+	return ret;
 }
 
 /* TC08: Con tro loi -> -EFAULT va buffer khong thay doi */
@@ -317,6 +399,7 @@ static int test_tc08_efault(void)
 	ssize_t n;
 	void * volatile bad_ptr = (void *)0x1;
 
+	ASSERT_TRUE(rfd >= 0 && wfd >= 0, "open");
 	ASSERT_TRUE(write(wfd, "KEEP_ME", 7) == 7, "seed buffer");
 
 	errno = 0;
@@ -338,36 +421,88 @@ static int test_tc08_efault(void)
 	return 0;
 }
 
-/* TC09: poll() bao POLLOUT / POLLIN / POLLHUP */
+/* TC09: poll() bao POLLOUT / POLLIN / !POLLOUT (full) / POLLIN|POLLHUP (EOF) */
 static int test_tc09_poll(void)
 {
 	int rfd = open(DEV0, O_RDONLY);
 	int wfd = open(DEV0, O_WRONLY);
 	struct pollfd pfd[2];
-	char buf[8];
+	char *buf = malloc(g_capacity);
+	int ret = -1;
+
+	if (!buf) {
+		perror("malloc");
+		if (wfd >= 0) close(wfd);
+		if (rfd >= 0) close(rfd);
+		return -1;
+	}
+	if (rfd < 0 || wfd < 0) {
+		fprintf(stderr, "FAIL [%s:%d]: open (errno=%d: %s)\n",
+			__func__, __LINE__, errno, strerror(errno));
+		goto out;
+	}
 
 	pfd[0].fd = rfd;
 	pfd[0].events = POLLIN;
 	pfd[1].fd = wfd;
 	pfd[1].events = POLLOUT;
 
-	ASSERT_TRUE(poll(pfd, 2, 100) == 1, "only wfd ready initially");
-	ASSERT_TRUE((pfd[0].revents & POLLIN) == 0, "rfd not readable");
-	ASSERT_TRUE((pfd[1].revents & POLLOUT) != 0, "wfd writable");
+	/* EMPTY: chi wfd san sang ghi */
+	if (poll(pfd, 2, 100) != 1 ||
+	    (pfd[0].revents & POLLIN) != 0 ||
+	    (pfd[1].revents & POLLOUT) == 0) {
+		fprintf(stderr, "FAIL [%s:%d]: EMPTY poll state (r=0x%x w=0x%x)\n",
+			__func__, __LINE__, pfd[0].revents, pfd[1].revents);
+		goto out;
+	}
 
-	ASSERT_TRUE(write(wfd, "HI", 2) == 2, "write HI");
-	ASSERT_TRUE(poll(pfd, 2, 100) == 2, "both ready");
-	ASSERT_TRUE((pfd[0].revents & POLLIN) != 0, "rfd readable");
+	/* PARTIAL: ca 2 san sang */
+	if (write(wfd, "HI", 2) != 2 ||
+	    poll(pfd, 2, 100) != 2 ||
+	    (pfd[0].revents & POLLIN) == 0 ||
+	    (pfd[1].revents & POLLOUT) == 0) {
+		fprintf(stderr, "FAIL [%s:%d]: PARTIAL poll state (r=0x%x w=0x%x)\n",
+			__func__, __LINE__, pfd[0].revents, pfd[1].revents);
+		goto out;
+	}
+	if (read(rfd, buf, 2) != 2) {
+		fprintf(stderr, "FAIL [%s:%d]: drain HI\n", __func__, __LINE__);
+		goto out;
+	}
 
-	ASSERT_TRUE(read(rfd, buf, 2) == 2, "drain");
-	close(wfd); /* Dong writer cuoi cung */
+	/* FULL: chi rfd san sang doc, wfd KHONG co POLLOUT */
+	memset(buf, 'P', g_capacity);
+	if (write(wfd, buf, g_capacity) != (ssize_t)g_capacity ||
+	    poll(pfd, 2, 100) != 1 ||
+	    (pfd[0].revents & POLLIN) == 0 ||
+	    (pfd[1].revents & POLLOUT) != 0) {
+		fprintf(stderr, "FAIL [%s:%d]: FULL poll state (r=0x%x w=0x%x)\n",
+			__func__, __LINE__, pfd[0].revents, pfd[1].revents);
+		goto out;
+	}
+	if (read(rfd, buf, g_capacity) != (ssize_t)g_capacity) {
+		fprintf(stderr, "FAIL [%s:%d]: drain full\n", __func__, __LINE__);
+		goto out;
+	}
 
-	ASSERT_TRUE(poll(&pfd[0], 1, 100) == 1, "rfd poll on EOF");
-	ASSERT_TRUE((pfd[0].revents & (POLLIN | POLLHUP)) != 0, "POLLHUP/POLLIN on EOF");
+	/* EOF: dong writer cuoi -> bat buoc co CA POLLIN va POLLHUP */
+	close(wfd);
+	wfd = -1;
+	if (poll(&pfd[0], 1, 100) != 1 ||
+	    (pfd[0].revents & (POLLIN | POLLHUP)) != (POLLIN | POLLHUP)) {
+		fprintf(stderr, "FAIL [%s:%d]: EOF poll state (r=0x%x, expected POLLIN|POLLHUP)\n",
+			__func__, __LINE__, pfd[0].revents);
+		goto out;
+	}
 
-	close(rfd);
-	printf("[PASS] TC09: poll() reports POLLIN, POLLOUT, POLLHUP\n");
-	return 0;
+	printf("[PASS] TC09: poll() reports EMPTY, PARTIAL, FULL (!POLLOUT), and EOF (POLLIN|POLLHUP)\n");
+	ret = 0;
+
+out:
+	if (wfd >= 0) close(wfd);
+	if (rfd >= 0) close(rfd);
+	free(buf);
+	return ret;
 }
 
 /* TC11: Stress test 4 luong ghi + 4 luong doc >= 60 giay */
@@ -383,6 +518,7 @@ struct __attribute__((packed)) stress_pkt {
 }; /* 32 bytes <= 64 bytes -> atomic write */
 
 static volatile int stop_writers = 0;
+static volatile int err_prints = 0;
 static pthread_mutex_t stat_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t sent_cnt[N_WRITERS];
 static uint64_t sent_seq_sum[N_WRITERS];
@@ -400,6 +536,7 @@ static void *stress_writer(void *arg)
 	if (fd < 0) {
 		perror("stress writer open");
 		stress_error = 1;
+		stop_writers = 1;
 		return NULL;
 	}
 	while (!stop_writers) {
@@ -411,11 +548,12 @@ static void *stress_writer(void *arg)
 		p.checksum = p.magic ^ p.writer_id ^ p.seq ^ p.payload;
 
 		ssize_t n = write(fd, &p, sizeof(p));
-		if (n != sizeof(p)) {
+		if (n != (ssize_t)sizeof(p)) {
 			if (errno == EINTR)
 				continue;
 			perror("stress write");
 			stress_error = 1;
+			stop_writers = 1;
 			break;
 		}
 		local_sum += seq;
@@ -436,10 +574,12 @@ static void *stress_reader(void *arg)
 	int fd = open(DEV0, O_RDONLY);
 	uint64_t l_cnt[N_WRITERS] = { 0 };
 	uint64_t l_sum[N_WRITERS] = { 0 };
+	uint64_t last_seq[N_WRITERS] = { 0 };
 
 	if (fd < 0) {
 		perror("stress reader open");
 		stress_error = 1;
+		stop_writers = 1;
 		return NULL;
 	}
 	for (;;) {
@@ -452,18 +592,35 @@ static void *stress_reader(void *arg)
 				continue;
 			perror("stress read");
 			stress_error = 1;
-			break;
+			stop_writers = 1;
+			continue;
 		}
-		if (n != sizeof(p) || p.magic != 0xCAFEBABEU ||
+		if (n != (ssize_t)sizeof(p) || p.magic != 0xCAFEBABEU ||
 		    p.writer_id >= N_WRITERS ||
 		    p.checksum != (p.magic ^ p.writer_id ^ p.seq ^ p.payload)) {
-			fprintf(stderr,
-				"CORRUPT PACKET! n=%zd magic=0x%x wid=%u seq=%llu\n",
-				n, p.magic, p.writer_id,
-				(unsigned long long)p.seq);
+			if (__sync_fetch_and_add(&err_prints, 1) < 4) {
+				fprintf(stderr,
+					"CORRUPT PACKET! n=%zd magic=0x%x wid=%u seq=%llu\n",
+					n, p.magic, p.writer_id,
+					(unsigned long long)p.seq);
+			}
 			stress_error = 1;
-			break;
+			stop_writers = 1;
+			continue; /* tiep tuc xa het den EOF tranh treo writer */
 		}
+		if (p.seq <= last_seq[p.writer_id]) {
+			if (__sync_fetch_and_add(&err_prints, 1) < 4) {
+				fprintf(stderr,
+					"OUT-OF-ORDER/DUP SEQ! wid=%u prev=%llu got=%llu\n",
+					p.writer_id,
+					(unsigned long long)last_seq[p.writer_id],
+					(unsigned long long)p.seq);
+			}
+			stress_error = 1;
+			stop_writers = 1;
+			continue;
+		}
+		last_seq[p.writer_id] = p.seq;
 		l_cnt[p.writer_id]++;
 		l_sum[p.writer_id] += p.seq;
 	}
@@ -488,20 +645,22 @@ static int test_tc11_stress(int seconds)
 	}
 
 	stop_writers = 0;
+	err_prints = 0;
 	stress_error = 0;
 	memset(sent_cnt, 0, sizeof(sent_cnt));
 	memset(sent_seq_sum, 0, sizeof(sent_seq_sum));
 	memset(recv_cnt, 0, sizeof(recv_cnt));
 	memset(recv_seq_sum, 0, sizeof(recv_seq_sum));
 
-	printf("[INFO] TC11: Starting 4 writers + 4 readers stress test for %d s...\n",
-	       seconds);
+	printf("[INFO] TC11: Starting 4 writers + 4 readers stress test for %d s (capacity=%zu)...\n",
+	       seconds, g_capacity);
 	for (int i = 0; i < N_READERS; i++)
 		pthread_create(&rt[i], NULL, stress_reader, NULL);
 	for (int i = 0; i < N_WRITERS; i++)
 		pthread_create(&wt[i], NULL, stress_writer, (void *)(uintptr_t)i);
 
-	sleep((unsigned int)seconds);
+	for (int ms = 0; ms < seconds * 1000 && !stop_writers; ms += 100)
+		usleep(100000);
 	stop_writers = 1;
 
 	for (int i = 0; i < N_WRITERS; i++)
@@ -511,9 +670,9 @@ static int test_tc11_stress(int seconds)
 	for (int i = 0; i < N_READERS; i++)
 		pthread_join(rt[i], NULL);
 
-	ASSERT_TRUE(!stress_error, "packet corruption/error during stress test");
+	ASSERT_TRUE(!stress_error, "packet corruption/order error during stress test");
 
-	uint64_t total_s = 0, total_r = 0;
+	uint64_t total_r = 0;
 	for (int i = 0; i < N_WRITERS; i++) {
 		printf("       Writer %d: sent=%llu, recv=%llu, seq_sum_match=%s\n",
 		       i, (unsigned long long)sent_cnt[i],
@@ -522,10 +681,9 @@ static int test_tc11_stress(int seconds)
 		ASSERT_TRUE(sent_cnt[i] > 0, "writer actually sent packets");
 		ASSERT_TRUE(sent_cnt[i] == recv_cnt[i], "lost or duplicate packets");
 		ASSERT_TRUE(sent_seq_sum[i] == recv_seq_sum[i], "seq sum mismatch");
-		total_s += sent_cnt[i];
 		total_r += recv_cnt[i];
 	}
-	printf("[PASS] TC11: Stress test passed (%llu packets = %llu bytes verified)\n",
+	printf("[PASS] TC11: Stress test passed (%llu packets = %llu bytes verified, monotonic seq OK)\n",
 	       (unsigned long long)total_r,
 	       (unsigned long long)(total_r * sizeof(struct stress_pkt)));
 	return 0;
@@ -534,8 +692,31 @@ static int test_tc11_stress(int seconds)
 int main(int argc, char **argv)
 {
 	int stress_secs = 60;
-	if (argc > 1)
-		stress_secs = atoi(argv[1]);
+	int stress_only = 0;
+
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--stress-only") == 0) {
+			stress_only = 1;
+		} else if (strcmp(argv[i], "--capacity") == 0 && i + 1 < argc) {
+			long cap = strtol(argv[++i], NULL, 10);
+			if (cap <= 0) {
+				fprintf(stderr, "Invalid --capacity value\n");
+				return 1;
+			}
+			g_capacity = (size_t)cap;
+		} else {
+			stress_secs = atoi(argv[i]);
+			if (stress_secs <= 0)
+				stress_secs = 60;
+		}
+	}
+
+	if (stress_only) {
+		if (test_tc11_stress(stress_secs))
+			return 1;
+		printf("=== STRESS-ONLY TEST PASSED ===\n");
+		return 0;
+	}
 
 	if (test_tc01_fifo_and_isolation()) return 1;
 	if (test_tc02_lseek_espipe()) return 1;
